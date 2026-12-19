@@ -56,13 +56,35 @@
         Object.keys(s.carburants).forEach(function (c) {      // seul le prix au litre est modifiable
           var src = (ds.carburants || {})[c] || {};
           if (typeof src.prixL === 'number' && isFinite(src.prixL) && src.prixL >= 0) s.carburants[c].prixL = src.prixL;
+          if (typeof src.l100 === 'number' && isFinite(src.l100) && src.l100 > 0) s.carburants[c].l100 = src.l100;
         });
-      } else if (typeof ds[k] === 'number' && isFinite(ds[k]) && ds[k] >= 0) s[k] = ds[k];
+      } else if (k !== 'puissanceKw' && typeof ds[k] === 'number' && isFinite(ds[k]) && ds[k] >= 0) s[k] = ds[k];   // puissance : fixe à 3,7 kW
     });
     var entries = (Array.isArray(d.entries) ? d.entries : []).map(cleanEntry).filter(Boolean);
-    return { app: APP_ID, version: 2, settings: s, entries: entries,
+    return { app: APP_ID, version: 2, settings: s, entries: entries, sim: normSim(d.sim, s),
              lastBackup: typeof d.lastBackup === 'string' ? d.lastBackup : null,
-             ui: { installDismissed: !!(d.ui && d.ui.installDismissed) } };
+             ui: { installDismissed: !!(d.ui && d.ui.installDismissed) },
+             auto: normAuto(d.auto), hist: normHist(d.hist) };
+  }
+  function normHist(h) {
+    var o = {};
+    if (h && typeof h === 'object') Object.keys(h).forEach(function (k) {
+      var v = h[k];
+      if (/^\d{4}-\d{2}-\d{2}$/.test(k) && v && isFinite(v.sp98) && isFinite(v.diesel) && v.sp98 > 0 && v.diesel > 0) o[k] = { sp98: +v.sp98, diesel: +v.diesel };
+    });
+    return o;
+  }
+  function normAuto(a) {
+    a = a && typeof a === 'object' ? a : {};
+    var cp = typeof a.cp === 'string' && /^\d{5}$/.test(a.cp) ? a.cp : '91090';
+    return { on: a.on !== false, cp: cp, maj: typeof a.maj === 'string' ? a.maj : null,
+             info: typeof a.info === 'string' ? a.info.slice(0, 120) : '' };
+  }
+  function normSim(x, s) {
+    x = x && typeof x === 'object' ? x : {};
+    var v = x.vals || {}, n = function (a, def) { return typeof a === 'number' && isFinite(a) && a >= 0 ? a : def; };
+    return { unit: x.unit === 'km' ? 'km' : 'kwh', mode: ['min', 'kwh', 'total'].indexOf(x.mode) > -1 ? x.mode : 'min',
+             qty: n(x.qty, s.kwhARecharger), vals: { min: n(v.min, s.prixMinute), kwh: n(v.kwh, s.prixKwhMaison), total: n(v.total, 4.5) } };
   }
   function cleanEntry(e) {
     if (!e || typeof e !== 'object' || typeof e.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(e.date)) return null;
@@ -103,30 +125,46 @@
   var S = function () { return db.settings; };
 
   /* ---------- État de l'interface ---------- */
-  var state = { tab: 'home', period: 'all', filter: 'all', addType: 'elec', editId: null, addDate: null, form: null };
+  var state = { tab: 'home', period: 'all', filter: 'all', addType: 'elec', editId: null, addDate: null, form: null, q: '' };
   var TITLES = {
     home: ['Vue d’ensemble', 'Électrique ou essence : ce que ça coûte vraiment'],
     history: ['Historique', 'Recharges et pleins'],
     add: ['Nouvelle entrée', 'Après une recharge ou un plein'],
-    sim: ['Recharge au temps', 'Durée et prix d’une recharge facturée à la minute'],
+    sim: ['Simulateur de recharge', 'Durée et prix, à la minute, au kWh ou au total'],
     settings: ['Réglages', 'Prix, sauvegarde, installation'],
     import: ['Vérifier l\u2019import', 'Coche les lignes à ajouter']
   };
 
   /* ---------- Références carburant, seuils, gains ---------- */
-  function refs() { var c = S().carburants; return { sp98: Calc.ref100(c.sp98), diesel: Calc.ref100(c.diesel) }; }
+  /* Historique des prix : un relevé par jour ; une entrée est comparée au prix de sa propre date. */
+  function recordPrices() {
+    var c = S().carburants; db.hist[todayStr()] = { sp98: c.sp98.prixL, diesel: c.diesel.prixL };
+  }
+  function priceAt(date) {
+    var keys = Object.keys(db.hist).sort(); if (!keys.length) return null;
+    var k = null; keys.forEach(function (x) { if (x <= date) k = x; });
+    return db.hist[k || keys[0]];       // avant le premier relevé : le plus ancien connu
+  }
+  function SD(date) {
+    var p = date ? priceAt(date) : null; if (!p) return S();
+    var s = clone(S()); s.carburants.sp98.prixL = p.sp98; s.carburants.diesel.prixL = p.diesel; return s;
+  }
+  function refs(at) {
+    if (at && typeof at === 'object') return at;
+    var c = SD(at).carburants; return { sp98: Calc.ref100(c.sp98), diesel: Calc.ref100(c.diesel) };
+  }
   /* Orange dès que l'électrique atteint le prix du diesel, rouge dès qu'elle atteint celui de l'essence. */
-  function level(c100) {
+  function level(c100, at) {
     if (c100 == null) return { lvl: 'none', tone: '', mark: '', text: '' };
-    var r = refs(), names = [];
+    var r = refs(at), names = [];
     if (c100 >= r.sp98) names.push('le SP98');
     if (c100 >= r.diesel) names.push('le diesel');
     if (!names.length) return { lvl: 'ok', tone: 'good', mark: '', text: 'Moins cher que le SP98 et le diesel' };
     if (c100 >= Math.max(r.sp98, r.diesel)) return { lvl: 'bad', tone: 'bad', mark: '▲ ', text: 'Plus cher que ' + names.join(' et ') };
     return { lvl: 'warn', tone: 'warn', mark: '! ', text: 'Plus cher que ' + names.join(' et ') };
   }
-  function toneFor(key) {            // couleur d'un écart positif selon le carburant
-    var r = refs(); return r[key] >= Math.max(r.sp98, r.diesel) ? 'bad' : 'warn';
+  function toneFor(key, at) {            // couleur d'un écart positif selon le carburant
+    var r = refs(at); return r[key] >= Math.max(r.sp98, r.diesel) ? 'bad' : 'warn';
   }
   function inPeriod(e) {
     if (state.period === 'all') return true;
@@ -204,18 +242,18 @@
   function chartsHtml(list) {
     var asc = list.filter(function (e) { return e.type === 'elec'; }).sort(function (a, b) { var x = sk(a), y = sk(b); return x < y ? -1 : x > y ? 1 : a.createdAt - b.createdAt; });
     if (!asc.length) return '';
-    var r = refs(), t = function (e) { return parseDate(e.date).getTime(); };
+    var t = function (e) { return parseDate(e.date).getTime(); };
     var cost = [], pk = [], g1 = [], g2 = [], c1 = 0, c2 = 0, tmin = t(asc[0]), tmax = t(asc[asc.length - 1]);
     asc.forEach(function (e) {
-      var c = Calc.elec(e, S()), k = Calc.compare(c, S());
+      var sd = SD(e.date), c = Calc.elec(e, sd), k = Calc.compare(c, sd);
       cost.push([t(e), c.cout100]); pk.push([t(e), c.prixKwh]);
       c1 += k.sp98.gain; c2 += k.diesel.gain; g1.push([t(e), c1]); g2.push([t(e), c2]);
     });
     var span = function (v) { return [[tmin, v], [tmax, v]]; };
     return '<section class="card"><h2>Coût aux 100 km · € dans le temps</h2>' + lineChart({
       label: 'Coût aux 100 km de chaque recharge, avec les niveaux SP98 et diesel', dec: 0,
-      series: [{ name: 'SP98 (seuil rouge)', color: 'var(--bad)', dash: true, pts: span(r.sp98) },
-               { name: 'Diesel (seuil orange)', color: 'var(--warn)', dash: true, pts: span(r.diesel) },
+      series: [{ name: 'SP98 (seuil rouge)', color: 'var(--bad)', dash: true, pts: asc.map(function (e) { return [t(e), refs(e.date).sp98]; }) },
+               { name: 'Diesel (seuil orange)', color: 'var(--warn)', dash: true, pts: asc.map(function (e) { return [t(e), refs(e.date).diesel]; }) },
                { name: 'Électrique', color: 'var(--primary)', dots: true, pts: cost }] }) + '</section>' +
       '<section class="card"><h2>Gain cumulé · € vs essence</h2>' + lineChart({
       label: 'Gain cumulé par rapport au SP98 et au diesel', dec: 0,
@@ -227,6 +265,14 @@
   }
 
   /* ---------- Accueil ---------- */
+  function barsHtml(rows, fmt) {
+    var max = Math.max.apply(null, rows.map(function (x) { return x.v; })) || 1;
+    return '<div class="bars" style="margin-top:14px">' + rows.map(function (x) {
+      var cls = x.k === 'bad' ? 'bad' : x.k === 'warn' ? 'warn' : x.k === 'fuel' ? 'fuel' : 'ok';
+      return '<div class="bar-row"><div class="top-line"><span>' + x.l + '</span><b class="' + (cls === 'bad' || cls === 'warn' ? cls : '') + '">' + (cls === 'bad' ? '▲ ' : cls === 'warn' ? '! ' : '') + fmt(x.v) + '</b></div>' +
+        '<div class="bar-track"><div class="bar ' + cls + '" style="width:' + Math.max(2, x.v / max * 100).toFixed(1) + '%"></div></div></div>';
+    }).join('') + '</div>';
+  }
   function viewHome() {
     var chips = [['all', 'Tout'], ['365', '12 mois'], ['30', '30 jours']].map(function (p) {
       return '<button class="chip" data-act="period" data-p="' + p[0] + '" aria-pressed="' + (state.period === p[0]) + '">' + p[1] + '</button>';
@@ -238,13 +284,15 @@
         '<p class="muted">Ajoute ta première recharge ou ton premier plein pour voir apparaître ici tes gains, tes courbes et la comparaison électrique / essence.</p>' +
         '<div class="btns"><button class="btn" data-act="tab" data-tab="add">Ajouter une entrée</button>' +
         '<button class="btn alt sm" data-act="importDocs">Importer un PDF ou un CSV</button>' +
-        '<button class="btn alt sm" data-act="samples">Charger les exemples du classeur</button></div></div>' + installBanner();
+        '<button class="btn alt sm" data-act="samples">Charger les exemples du classeur</button></div></div>' + appLinks() + installBanner();
     }
     var list = sorted(db.entries.filter(inPeriod));
     var out = '<div class="chips" role="group" aria-label="Période">' + chips + '</div>';
     if (!list.length) return out + '<div class="card muted">Aucune entrée sur cette période.</div>' + installBanner();
 
-    var r = Calc.resume(list, S()), ref = refs(), c100 = r.elec.cout100, lv = level(c100);
+    var r = Calc.resume(list, function (e) { return SD(e.date); }), c100 = r.elec.cout100;
+    /* référence = prix du jour de chaque recharge (moyenne pondérée par les km) */
+    var ref = r.elec.km > 0 ? { sp98: r.trip.sp98 * 100 / r.elec.km, diesel: r.trip.diesel * 100 / r.elec.km } : refs(), lv = level(c100, ref);
 
     /* Gain */
     out += '<section class="card hero"><div class="label">Gain par rapport à l’essence</div><div class="gains">';
@@ -266,18 +314,27 @@
         '<span class="pill ' + (lv.tone === 'good' ? 'good' : lv.tone) + '">' + lv.text + '</span>';
       var rows = [{ l: 'Électrique · moyenne', v: c100, k: lv.lvl }];
       var last = sorted(list.filter(function (e) { return e.type === 'elec'; }))[0];
-      if (last) { var lc = Calc.elec(last, S()); if (lc) rows.push({ l: 'Dernière recharge', v: lc.cout100, k: level(lc.cout100).lvl }); }
+      if (last) { var lc = Calc.elec(last, SD(last.date)); if (lc) rows.push({ l: 'Dernière recharge', v: lc.cout100, k: level(lc.cout100, last.date).lvl }); }
       rows.push({ l: 'Diesel', v: ref.diesel, k: 'fuel' }, { l: 'SP98', v: ref.sp98, k: 'fuel' });
-      var max = Math.max.apply(null, rows.map(function (x) { return x.v; })) || 1;
-      out += '<div class="bars" style="margin-top:14px">' + rows.map(function (x) {
-        var cls = x.k === 'bad' ? 'bad' : x.k === 'warn' ? 'warn' : x.k === 'fuel' ? 'fuel' : 'ok';
-        return '<div class="bar-row"><div class="top-line"><span>' + x.l + '</span><b class="' + (cls === 'bad' || cls === 'warn' ? cls : '') + '">' + (cls === 'bad' ? '▲ ' : cls === 'warn' ? '! ' : '') + eur(x.v) + '</b></div>' +
-          '<div class="bar-track"><div class="bar ' + cls + '" style="width:' + Math.max(2, x.v / max * 100).toFixed(1) + '%"></div></div></div>';
-      }).join('') + '</div>';
+      out += barsHtml(rows, function (v) { return eur(v); });
       out += '<table class="cmp"><thead><tr><th>Écart aux 100 km</th><th>SP98</th><th>Diesel</th></tr></thead><tbody><tr><td>Électrique − essence</td>' +
-        ['sp98', 'diesel'].map(function (k) { var d = c100 - ref[k]; return '<td class="' + (d <= 0 ? 'good' : toneFor(k)) + '">' + sg(d, 2) + ' €</td>'; }).join('') +
+        ['sp98', 'diesel'].map(function (k) { var d = c100 - ref[k]; return '<td class="' + (d <= 0 ? 'good' : toneFor(k, ref)) + '">' + sg(d, 2) + ' €</td>'; }).join('') +
         '</tr></tbody></table>' +
-        '<p class="hint">Orange : l’électrique atteint le prix du diesel. Rouge : elle atteint celui du SP98. Négatif = tu gagnes.</p></section>';
+        '<p class="hint">Référence calculée avec le prix du carburant le jour de chaque recharge. Orange : l’électrique atteint le prix du diesel. Rouge : elle atteint celui du SP98. Négatif = tu gagnes.</p></section>';
+    }
+
+    /* Prix du kWh comparé à l'essence et au diesel (même distance parcourue) */
+    if (r.elec.prixKwh != null) {
+      var cb = S().carburants, kmkwh = S().autonomieKm / S().capaciteKwh;
+      var eq = { sp98: r.trip.sp98 / r.elec.kwh, diesel: r.trip.diesel / r.elec.kwh };   // prix du jour de chaque recharge
+      out += '<section class="card"><h2>Prix du kWh · comparé à l’essence</h2>' +
+        '<div class="avg"><span class="big ' + lv.tone + '">' + (lv.mark ? '<span class="mk">' + lv.mark + '</span>' : '') + nf(r.elec.prixKwh) + '<small>€ / kWh</small></span></div><p class="hint" style="margin:0 0 10px">Prix moyen payé sur la période</p>' +
+        '<span class="pill ' + (lv.tone === 'good' ? 'good' : lv.tone) + '">' + lv.text + '</span>' +
+        barsHtml([{ l: 'Ton kWh (moyenne)', v: r.elec.prixKwh, k: lv.lvl },
+                  { l: 'Équivalent diesel', v: eq.diesel, k: 'fuel' },
+                  { l: 'Équivalent SP98', v: eq.sp98, k: 'fuel' }], function (v) { return nf(v) + ' €/kWh'; }) +
+        '<p class="hint">1 kWh te fait rouler ' + nf(kmkwh) + ' km. Ces km coûteraient ' + eur(eq.sp98) + ' en SP98 (' + nf(cb.sp98.l100, 1) + ' L/100 km) ou ' + eur(eq.diesel) +
+        ' en diesel (' + nf(cb.diesel.l100, 1) + ' L/100 km), au prix du carburant le jour de chaque recharge : tant que ton kWh coûte moins, tu gagnes.</p></section>';
     }
 
     /* Courbes */
@@ -296,9 +353,7 @@
     out += '</div></section>';
 
     out += monthsCard();
-    out += '<section class="card"><h2>Dernières entrées</h2><ul class="list">' + sorted(db.entries).slice(0, 3).map(itemHtml).join('') +
-      '</ul><div class="btns"><button class="btn alt sm" data-act="tab" data-tab="history">Voir tout l’historique</button></div></section>';
-    return out + backupBanner() + installBanner();
+    return out + appLinks() + backupBanner() + installBanner();
   }
   function stat(v, l, cls) { return '<div class="stat ' + (cls || '') + '"><div class="v">' + v + '</div><div class="l">' + l + '</div></div>'; }
 
@@ -347,32 +402,50 @@
     return nf(c.litres) + ' L · ' + nf(c.prixL) + ' €/L';
   }
   function itemHtml(e) {
-    var c = Calc.calcEntry(e, S()), right = '', cls = '';
-    if (c && e.type === 'elec') { var lv = level(c.cout100); right = lv.mark + nf(c.cout100) + ' €/100 km'; cls = lv.lvl === 'bad' || lv.lvl === 'warn' ? lv.lvl : ''; }
+    var c = Calc.calcEntry(e, SD(e.date)), right = '', cls = '';
+    if (c && e.type === 'elec') { var lv = level(c.cout100, e.date); right = lv.mark + nf(c.cout100) + ' €/100 km'; cls = lv.lvl === 'bad' || lv.lvl === 'warn' ? lv.lvl : ''; }
     return '<li><button class="item" data-act="open" data-id="' + esc(e.id) + '">' +
       '<span class="ico ' + (e.type === 'essence' ? 'fuel' : '') + '">' + svg(e.type) + '</span>' +
       '<span class="mid"><div class="t">' + esc(entryTitle(e)) + '</div><div class="s">' + esc(fmtWhen(e) + ' · ' + entryDetail(e, c)) + '</div></span>' +
       '<span class="r"><b>' + (c ? eur(c.cout) : '—') + '</b><span class="' + cls + '">' + right + '</span></span></button></li>';
   }
-  function viewHistory() {
-    var filters = [['all', 'Tout'], ['elec', 'Électricité'], ['essence', 'Essence']];
-    var chips = '<div class="chips" role="group" aria-label="Filtre">' + filters.map(function (f) {
-      return '<button class="chip" data-act="filter" data-f="' + f[0] + '" aria-pressed="' + (state.filter === f[0]) + '">' + f[1] + '</button>';
-    }).join('') + '</div>';
-    var list = sorted(db.entries.filter(function (e) { return state.filter === 'all' || e.type === state.filter; }));
+  function normText(x) { return String(x).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, ''); }
+  function haystack(e) {
+    var c = Calc.calcEntry(e, S()) || {}, d = parseDate(e.date), dd = e.date.split('-').reverse();
+    var num2 = function (n) { return n == null ? '' : nf(n) + ' ' + String(Math.round(n * 100) / 100); };
+    return normText([entryTitle(e), e.type === 'elec' ? 'electricite electrique recharge borne' : 'essence plein carburant', e.note || '', e.date,
+      dd.join('/'), dd.join('.'), d.toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' }),
+      d.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' }), e.time || '',
+      num2(c.kwh), num2(c.km), num2(c.litres), num2(c.cout), num2(c.prixKwh), num2(c.prixL)].join(' ')).replace(/,/g, '.');
+  }
+  function histBody() {
+    var toks = normText(state.q).replace(/,/g, '.').split(/\s+/).filter(Boolean);
+    var base = db.entries.filter(function (e) { return state.filter === 'all' || e.type === state.filter; });
+    var list = sorted(base.filter(function (e) { if (!toks.length) return true; var h = haystack(e); return toks.every(function (t) { return h.indexOf(t) > -1; }); }));
     if (!list.length) {
-      return chips + '<div class="card empty">' + svg('box') + '<h2>Rien à afficher</h2><p class="muted">Aucune entrée dans cette catégorie.</p>' +
-        '<div class="btns"><button class="btn" data-act="tab" data-tab="add">Ajouter une entrée</button></div></div>';
+      return '<div class="card empty">' + svg('box') + '<h2>Rien à afficher</h2><p class="muted">' +
+        (toks.length ? 'Aucun résultat pour « ' + esc(state.q.trim()) + ' ».' : 'Aucune entrée dans cette catégorie.') + '</p>' +
+        (toks.length ? '' : '<div class="btns"><button class="btn" data-act="tab" data-tab="add">Ajouter une entrée</button></div>') + '</div>';
     }
-    var out = chips, cur = '';
+    var out = '', cur = '';
     list.forEach(function (e) {
       var g = parseDate(e.date).toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' });
       if (g !== cur) { if (cur) out += '</ul></section>'; out += '<div class="group">' + g + '</div><section class="card"><ul class="list">'; cur = g; }
       out += itemHtml(e);
     });
     out += '</ul></section>';
-    var t = Calc.resume(list, S());
-    return out + '<p class="hint" style="text-align:center">' + list.length + ' entrée' + (list.length > 1 ? 's' : '') + ' · ' + eur(t.coutTotal) + '</p>';
+    var t = Calc.resume(list, function (e) { return SD(e.date); });
+    return out + '<p class="hint" style="text-align:center">' + list.length + (toks.length ? ' / ' + base.length : '') + ' entrée' + (list.length > 1 ? 's' : '') + ' · ' + eur(t.coutTotal) + '</p>';
+  }
+  function viewHistory() {
+    var filters = [['all', 'Tout'], ['elec', 'Électricité'], ['essence', 'Essence']];
+    var chips = '<div class="chips" role="group" aria-label="Filtre">' + filters.map(function (f) {
+      return '<button class="chip" data-act="filter" data-f="' + f[0] + '" aria-pressed="' + (state.filter === f[0]) + '">' + f[1] + '</button>';
+    }).join('') + '</div>';
+    var search = '<label class="inp search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>' +
+      '<input id="histSearch" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" ' +
+      'placeholder="Rechercher : date, lieu, montant…" aria-label="Rechercher dans l’historique" value="' + esc(state.q) + '"></label>';
+    return chips + search + '<div id="histList">' + histBody() + '</div>';
   }
 
   /* ---------- Lignes de résultats (saisie en direct et détail) ---------- */
@@ -381,8 +454,8 @@
       return '<div class="row' + (r.main ? ' main' : '') + '"><span class="k">' + r.k + '</span><span class="v ' + (r.tone || '') + '">' + r.v + ' <small>' + (r.u || '') + '</small></span></div>';
     }).join('');
   }
-  function elecRows(c) {
-    var lv = level(c.cout100);
+  function elecRows(c, date) {
+    var lv = level(c.cout100, date);
     return [
       { k: 'Énergie rechargée', v: nf(c.kwh), u: 'kWh' },
       { k: 'Distance équivalente', v: nf(c.km, 1), u: 'km' },
@@ -392,11 +465,11 @@
     ];
   }
   /* Même trajet en essence : coût équivalent et écart, instantanément */
-  function compareHtml(c) {
-    var k = Calc.compare(c, S()), lv = level(c.cout100), s = S().carburants;
+  function compareHtml(c, date) {
+    var k = Calc.compare(c, SD(date)), lv = level(c.cout100, date), s = S().carburants;
     var cell = function (key) {
       var d = k[key];
-      var tone = d.ecart100 <= 0 ? 'good' : toneFor(key);
+      var tone = d.ecart100 <= 0 ? 'good' : toneFor(key, date);
       return { trip: eur(d.trip), ecart: sgEur(-d.gain), e100: sg(d.ecart100, 2) + ' €', tone: tone };
     };
     var a = cell('sp98'), b = cell('diesel');
@@ -482,11 +555,11 @@
   }
   function updatePreview() {
     var e = readAdd(), box = $('#preview'); if (!e || !box) return;
-    var c = Calc.calcEntry(e, S()), hint = $('#qHint');
+    var c = Calc.calcEntry(e, SD(e.date)), hint = $('#qHint');
     if (hint) hint.textContent = state.form.qtyUnit === 'km' ? 'Autonomie gagnée affichée par la voiture, convertie à ' + nf(S().autonomieKm, 0) + ' km pour ' + nf(S().capaciteKwh, 0) + ' kWh.' : '';
     if (!c) { box.innerHTML = '<div class="res"><p class="muted small" style="margin:0">Renseigne la quantité et le coût pour voir les résultats.</p></div>'; return; }
-    box.innerHTML = '<div class="res"><h3>Résultats <span class="tag calc">Calculé</span></h3>' + rowsHtml(e.type === 'elec' ? elecRows(c) : essenceRows(c)) + '</div>' +
-      (e.type === 'elec' ? compareHtml(c) : '');
+    box.innerHTML = '<div class="res"><h3>Résultats <span class="tag calc">Calculé</span></h3>' + rowsHtml(e.type === 'elec' ? elecRows(c, e.date) : essenceRows(c)) + '</div>' +
+      (e.type === 'elec' ? compareHtml(c, e.date) : '');
   }
   function toggleField(act, v) {
     var f = state.form, form = $('#addForm');
@@ -528,27 +601,37 @@
 
   /* ---------- Simulateur : recharge au temps ---------- */
   function viewSim() {
-    var s = S();
+    var m = db.sim, s = S();
     return '<form class="card" onsubmit="return false" novalidate>' +
-      setField('Énergie à recharger', 'kwhARecharger', 'kWh', s.kwhARecharger, 'saisie') +
-      setField('Puissance de recharge', 'puissanceKw', 'kW', s.puissanceKw, 'fixe') +
-      setField('Prix à la minute', 'prixMinute', '€/min', s.prixMinute, 'saisie') +
-      '<div class="res" id="simRes"></div></form>' +
-      '<p class="hint" style="padding:0 6px">Mêmes calculs que le classeur : durée = kWh ÷ kW, minutes = durée × 60, prix = minutes × €/min. Les valeurs saisies sont conservées.</p>';
+      '<div class="field"><div class="lab"><label for="simQty">Énergie à recharger</label>' + mini('simUnit', m.unit, [['kwh', 'kWh'], ['km', 'km']]) + '</div>' +
+      inp('simQty', m.unit === 'kwh' ? 'kWh' : 'km', plain(m.qty), '', 'simQty') + '</div>' +
+      '<div class="field"><div class="lab"><label for="simVal">Prix</label>' + mini('simMode', m.mode, [['min', '€/min'], ['kwh', '€/kWh'], ['total', '€ total']]) + '</div>' +
+      inp('simVal', { min: '€/min', kwh: '€/kWh', total: '€' }[m.mode], plain(m.vals[m.mode]), '', 'simVal') + '</div>' +
+      '<div class="row"><span class="k">Puissance de recharge <span class="tag fixe">Fixe</span></span><span class="v">' + nf(s.puissanceKw, 1) + ' <small>kW</small></span></div>' +
+      '<div id="simRes"></div></form>' +
+      '<p class="hint" style="padding:0 6px">Durée = kWh ÷ ' + nf(s.puissanceKw, 1) + ' kW (formules du classeur). Orange ou rouge : la recharge coûte plus cher que le diesel ou le SP98 pour les mêmes km. Les valeurs saisies sont conservées.</p>';
+  }
+  function simToggle(act, v) {
+    var m = db.sim;
+    if (act === 'simUnit') { m.unit = v; $('#simQtyU').textContent = v === 'kwh' ? 'kWh' : 'km'; }
+    else { m.mode = v; $('#simVal').value = plain(m.vals[v]); $('#simValU').textContent = { min: '€/min', kwh: '€/kWh', total: '€' }[v]; $('#simVal').closest('.inp').classList.remove('bad'); }
+    document.querySelectorAll('[data-act="' + act + '"]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.v === v)); });
+    save(); updateSim();
   }
   function updateSim() {
-    var s = S(), box = $('#simRes'); if (!box) return;
-    var r = Calc.auTemps({ kwh: s.kwhARecharger, kw: s.puissanceKw, prixMin: s.prixMinute });
-    if (!r) { box.innerHTML = '<p class="muted small" style="margin:0">Renseigne une puissance supérieure à 0.</p>'; return; }
-    var h = Math.floor(r.minutes / 60), m = Math.round(r.minutes - h * 60);
-    if (m === 60) { h++; m = 0; }
-    var maison = s.kwhARecharger * s.prixKwhMaison;
-    box.innerHTML = '<h3>Résultats <span class="tag calc">Calculé</span></h3>' +
-      '<div class="row"><span class="k">Durée</span><span class="v">' + nf(r.heures) + ' <small>h</small></span></div>' +
-      '<div class="row"><span class="k">Minutes de recharge</span><span class="v">' + nf(r.minutes) + ' <small>min · ' + h + ' h ' + String(m).padStart(2, '0') + '</small></span></div>' +
-      '<div class="row main"><span class="k">Prix de la recharge</span><span class="v">' + nf(r.prix) + ' <small>€</small></span></div>' +
-      '<div class="row"><span class="k">Équivalent au kWh</span><span class="v">' + nf(r.prixKwh) + ' <small>€/kWh</small></span></div>' +
-      '<div class="row"><span class="k">Même énergie au prix du kWh par défaut</span><span class="v">' + nf(maison) + ' <small>€</small></span></div>';
+    var box = $('#simRes'); if (!box) return;
+    var m = db.sim, s = S();
+    var r = Calc.simulation({ qtyUnit: m.unit, qty: m.qty, mode: m.mode, price: m.vals[m.mode] }, s);
+    if (!r) { box.innerHTML = '<div class="res"><p class="muted small" style="margin:0">Renseigne une quantité supérieure à 0.</p></div>'; return; }
+    var h = Math.floor(r.minutes / 60), mi = Math.round(r.minutes - h * 60);
+    if (mi === 60) { h++; mi = 0; }
+    var lv = level(r.cout100);
+    var rows = [{ k: 'Énergie', v: nf(r.kwh), u: 'kWh' }, { k: 'Distance équivalente', v: nf(r.km, 1), u: 'km' },
+      { k: 'Durée', v: nf(r.heures), u: 'h' }, { k: 'Minutes de recharge', v: nf(r.minutes), u: 'min · ' + h + ' h ' + String(mi).padStart(2, '0') }];
+    if (m.mode !== 'kwh') rows.push({ k: 'Prix du kWh', v: nf(r.prixKwh), u: '€/kWh' });
+    if (m.mode !== 'min') rows.push({ k: 'Prix à la minute', v: nf(r.prixMin, 3), u: '€/min' });
+    rows.push({ k: 'Prix de la recharge', v: lv.mark + nf(r.cout), u: '€', main: true, tone: lv.tone === 'good' ? '' : lv.tone });
+    box.innerHTML = '<div class="res"><h3>Résultats <span class="tag calc">Calculé</span></h3>' + rowsHtml(rows) + '</div>' + compareHtml(r);
   }
 
   /* ---------- Réglages ---------- */
@@ -560,19 +643,25 @@
   function viewSettings() {
     var s = S(), c = s.carburants, r = refs();
     var last = db.lastBackup ? 'Dernière sauvegarde : ' + new Date(db.lastBackup).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' }) : 'Aucune sauvegarde effectuée pour l’instant.';
-    return '<section class="card"><h2>Prix des carburants de référence</h2>' +
-      '<p class="muted small" style="margin-top:0">Servent à la comparaison et au calcul du gain. Coût aux 100 km = prix au litre × consommation (fixe).</p>' +
-      setField('SP98 · prix au litre', 'carburants.sp98.prixL', '€/L', c.sp98.prixL, 'saisie', 'Consommation fixe : ' + nf(c.sp98.l100, 1) + ' L/100 km → ' + nf(r.sp98) + ' €/100 km (seuil rouge).') +
-      setField('Diesel · prix au litre', 'carburants.diesel.prixL', '€/L', c.diesel.prixL, 'saisie', 'Consommation fixe : ' + nf(c.diesel.l100, 1) + ' L/100 km → ' + nf(r.diesel) + ' €/100 km (seuil orange).') + '</section>' +
+    return '<section class="card"><h2>Carburants de référence</h2>' +
+      '<p class="muted small" style="margin-top:0">Servent à la comparaison, au calcul du gain et aux seuils de couleur. Coût aux 100 km = prix au litre × consommation.</p>' +
+      '<p style="margin:0 0 6px;font-weight:600">Prix à jour à chaque ouverture</p><div class="chips" role="group"><button class="chip" data-act="autoToggle" data-v="1" aria-pressed="' + db.auto.on + '">Activé</button><button class="chip" data-act="autoToggle" data-v="0" aria-pressed="' + !db.auto.on + '">Désactivé</button></div><p class="hint" style="margin:0 0 12px">Si activé, les prix au litre SP98 et gazole sont remplacés à chaque ouverture (prix le plus bas parmi les stations du code postal, données publiques). Désactive pour garder tes propres prix.</p>' +
+      '<label class="field"><span class="lab"><span>Code postal</span></span><span class="inp"><input type="text" inputmode="numeric" maxlength="5" autocomplete="off" data-auto="cp" value="' + db.auto.cp + '"></span></label>' +
+      '<p class="hint" style="margin:0 0 10px">' + autoNote() + '</p>' +
+      '<div class="btns" style="margin-bottom:12px"><button class="btn alt sm" data-act="fuelNow">Mettre à jour maintenant</button></div>' +
+      setField('SP98 · prix au litre', 'carburants.sp98.prixL', '€/L', c.sp98.prixL, 'saisie') +
+      setField('SP98 · consommation', 'carburants.sp98.l100', 'L/100 km', c.sp98.l100, 'saisie', '→ ' + nf(r.sp98) + ' €/100 km (seuil rouge).') +
+      setField('Diesel · prix au litre', 'carburants.diesel.prixL', '€/L', c.diesel.prixL, 'saisie') +
+      setField('Diesel · consommation', 'carburants.diesel.l100', 'L/100 km', c.diesel.l100, 'saisie', '→ ' + nf(r.diesel) + ' €/100 km (seuil orange).') + '</section>' +
 
       '<section class="card"><h2>Électricité</h2>' +
       setField('Prix du kWh par défaut', 'prixKwhMaison', '€/kWh', s.prixKwhMaison, 'saisie', 'Proposé à la première saisie (ensuite, le dernier prix saisi est repris).') +
-      setField('Prix à la minute (borne)', 'prixMinute', '€/min', s.prixMinute, 'saisie') + '</section>' +
+      '</section>' +
 
       '<section class="card"><h2>Valeurs fixes du véhicule</h2>' +
       setField('Autonomie électrique du plein', 'autonomieKm', 'km', s.autonomieKm, 'fixe', 'Classeur B2 : 31 km pour un plein de 7 kWh.') +
       setField('Capacité du plein', 'capaciteKwh', 'kWh', s.capaciteKwh, 'fixe', 'Classeur C2. Conversion kWh ↔ km partout : 31 ÷ 7 = ' + nf(s.autonomieKm / s.capaciteKwh) + ' km/kWh.') +
-      setField('Puissance de recharge', 'puissanceKw', 'kW', s.puissanceKw, 'fixe', 'Classeur E6.') +
+      '<div class="row"><span class="k">Puissance de recharge <span class="tag fixe">Fixe</span></span><span class="v">' + nf(s.puissanceKw, 1) + ' <small>kW</small></span></div><p class="hint" style="margin-top:0">Classeur E6 : utilisée par le simulateur.</p>' +
       '<div class="btns"><button class="btn alt sm" data-act="resetSettings">Revenir aux valeurs du classeur</button></div></section>' +
 
       '<section class="card"><h2>Sauvegarde</h2>' +
@@ -621,9 +710,9 @@
   }
   function openEntry(id) {
     var e = db.entries.filter(function (x) { return x.id === id; })[0]; if (!e) return;
-    var c = Calc.calcEntry(e, S());
+    var c = Calc.calcEntry(e, SD(e.date));
     openSheet('<h3>' + esc(entryTitle(e)) + '</h3><p class="sub">' + esc(fmtWhen(e) + ' · ' + entryDetail(e, c)) + '</p>' +
-      (c ? '<div class="res">' + rowsHtml(e.type === 'elec' ? elecRows(c) : essenceRows(c)) + '</div>' + (e.type === 'elec' ? compareHtml(c) : '') : '') +
+      (c ? '<div class="res">' + rowsHtml(e.type === 'elec' ? elecRows(c, e.date) : essenceRows(c)) + '</div>' + (e.type === 'elec' ? compareHtml(c, e.date) : '') : '') +
       (e.note ? '<p class="small muted">Note : ' + esc(e.note) + '</p>' : '') +
       '<div class="btns"><button class="btn" data-sheet="edit">Modifier</button>' +
       '<button class="btn danger" data-sheet="del">Supprimer</button>' +
@@ -671,7 +760,7 @@
     var q = function (v) { v = v == null ? '' : String(v); return /[;"\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
     var f = function (n) { return n == null ? '' : String(Math.round(n * 1e4) / 1e4).replace('.', ','); };
     var lines = [head.join(';')].concat(sorted(db.entries).reverse().map(function (e) {
-      var c = Calc.calcEntry(e, S()) || {}, k = e.type === 'elec' && c.km ? Calc.compare(c, S()) : null;
+      var sd = SD(e.date), c = Calc.calcEntry(e, sd) || {}, k = e.type === 'elec' && c.km ? Calc.compare(c, sd) : null;
       return [e.date, e.type === 'elec' ? 'electricite' : 'essence', f(c.kwh), f(c.km), f(c.cout), f(c.prixKwh), f(c.cout100),
         f(k && k.sp98.gain), f(k && k.diesel.gain), f(c.litres), f(c.prixL), e.note].map(q).join(';');
     }));
@@ -802,7 +891,7 @@
     if (r.minutes) sub.push(Importer.fmtDur(r.minutes));
     if (r.type === 'elec') {
       var c = Calc.elec({ qtyUnit: r.qtyUnit, qty: r.qty, costMode: 'total', costVal: r.cost }, S());
-      if (c) { var lv = level(c.cout100); right = lv.mark + nf(c.cout100, 1) + ' €/100 km'; cls = lv.lvl === 'bad' || lv.lvl === 'warn' ? lv.lvl : ''; sub.push(nf(c.prixKwh) + ' €/kWh'); }
+      if (c) { var lv = level(c.cout100, r.date); right = lv.mark + nf(c.cout100, 1) + ' €/100 km'; cls = lv.lvl === 'bad' || lv.lvl === 'warn' ? lv.lvl : ''; sub.push(nf(c.prixKwh) + ' €/kWh'); }
     } else if (r.qty > 0) sub.push(nf(r.cost / r.qty) + ' €/L');
     return '<li><label class="irow' + (r.dup ? ' dupe' : '') + '"><input type="checkbox" data-sel="' + gi + ':' + ri + '"' + (r.sel ? ' checked' : '') + '>' +
       '<span class="imid"><b>' + esc(fmtDate(r.date) + (r.time ? ' · ' + r.time : '')) + (r.dup ? ' <span class="badge">Déjà présent</span>' : '') + '</b>' +
@@ -863,6 +952,7 @@
     else if (a === 'open') openEntry(t.dataset.id);
     else if (a === 'addType') { var f = $('#addForm'); if (f) state.addDate = f.elements.date.value; state.addType = t.dataset.t; state.form = null; render(); }
     else if (a === 'qtyUnit' || a === 'costMode') toggleField(a, t.dataset.v);
+    else if (a === 'simUnit' || a === 'simMode') simToggle(a, t.dataset.v);
     else if (a === 'importDocs') $('#importDocs').click();
     else if (a === 'csvModel') csvModel();
     else if (a === 'confirmImport') confirmImport();
@@ -876,6 +966,8 @@
     else if (a === 'exportCsv') exportCsv();
     else if (a === 'import') $('#importFile').click();
     else if (a === 'samples') loadSamples();
+    else if (a === 'fuelNow') updateFuel(true);
+    else if (a === 'autoToggle') { db.auto.on = t.dataset.v === '1'; save(); render(); if (db.auto.on) updateFuel(false); }
     else if (a === 'dismissInstall') { db.ui.installDismissed = true; save(); render(); }
     else if (a === 'guide') { state.openGuide = true; state.tab = 'settings'; render(); var g = $('#guide'); if (g) g.scrollIntoView(); }
     else if (a === 'goBackup') go('settings');
@@ -891,11 +983,24 @@
   document.addEventListener('submit', function (ev) { if (ev.target.id === 'addForm') { ev.preventDefault(); saveEntry(); } });
   document.addEventListener('input', function (ev) {
     var t = ev.target;
+    if (t.id === 'histSearch') { state.q = t.value; $('#histList').innerHTML = histBody(); return; }
+    if (t.id === 'simQty' || t.id === 'simVal') {
+      var sv = num(t.value), sb = t.closest('.inp');
+      if (sv == null || sv < 0) { sb.classList.add('bad'); return; }
+      sb.classList.remove('bad');
+      if (t.id === 'simQty') db.sim.qty = sv; else db.sim.vals[db.sim.mode] = sv;
+      save(); updateSim(); return;
+    }
     if (t.closest('#addForm')) { var bx = t.closest('.inp'); if (bx) bx.classList.remove('bad'); updatePreview(); }
+    if (t.dataset && t.dataset.auto === 'cp') {
+      var okcp = /^\d{5}$/.test(t.value.trim()); t.closest('.inp').classList.toggle('bad', !okcp);
+      if (okcp) { db.auto.cp = t.value.trim(); save(); }
+      return;
+    }
     if (t.dataset && t.dataset.set) {
       var v = num(t.value), box = t.closest('.inp');
-      if (v == null || v < 0) { box.classList.add('bad'); return; }
-      box.classList.remove('bad'); setPath(t.dataset.set, v); save();
+      if (v == null || v < 0 || (v === 0 && /l100$|capaciteKwh$|autonomieKm$/.test(t.dataset.set))) { box.classList.add('bad'); return; }
+      box.classList.remove('bad'); setPath(t.dataset.set, v); if (/prixL$/.test(t.dataset.set)) recordPrices(); save();
       if (state.tab === 'sim') updateSim();
     }
   });
@@ -922,8 +1027,74 @@
     var f = ev.target.files && ev.target.files[0]; ev.target.value = ''; if (f) handleImport(f);
   });
 
+  /* ---------- Prix des carburants (open data, mise à jour à l'ouverture) ---------- */
+  var FUEL_API = 'https://data.economie.gouv.fr/api/explore/v2.1/catalog/datasets/prix-des-carburants-en-france-flux-instantane-v2/records';
+  function fuelUrl(where) {
+    return FUEL_API + '?limit=100&select=' + encodeURIComponent('cp,ville,sp98_prix,gazole_prix') + '&where=' + encodeURIComponent(where);
+  }
+  function avgPrices(rows, field) {
+    var v = rows.map(function (r) { return Number(r[field]); }).filter(function (x) { return isFinite(x) && x > 0.8 && x < 4; });
+    return v.length ? { avg: Math.min.apply(null, v), n: v.length } : null;
+  }
+  function getJson(url) {
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null, t = ctl && setTimeout(function () { ctl.abort(); }, 8000);
+    return fetch(url, { cache: 'no-store', signal: ctl ? ctl.signal : undefined, credentials: 'omit' }).then(function (r) {
+      clearTimeout(t); if (!r.ok) throw new Error('http ' + r.status); return r.json();
+    });
+  }
+  /* Code postal d'abord ; si aucune station n'a les deux prix, repli sur le département. */
+  function fetchFuel(cp) {
+    function pick(rows) {
+      var a = avgPrices(rows, 'sp98_prix'), b = avgPrices(rows, 'gazole_prix');
+      return a && b ? { sp98: a, gazole: b } : null;
+    }
+    return getJson(fuelUrl('cp="' + cp + '"')).then(function (j) {
+      var r = pick(j.results || []); if (r) { r.zone = 'code postal ' + cp; return r; }
+      return getJson(fuelUrl('startswith(cp,"' + cp.slice(0, 2) + '")')).then(function (j2) {
+        var r2 = pick(j2.results || []); if (!r2) throw new Error('no data'); r2.zone = 'département ' + cp.slice(0, 2); return r2;
+      });
+    });
+  }
+  var fuelBusy = false;
+  function updateFuel(manual) {
+    if (fuelBusy || (!manual && !db.auto.on)) return;
+    if (typeof fetch !== 'function' || navigator.onLine === false) { if (manual) toast('Pas de connexion : derniers prix conservés'); return; }
+    fuelBusy = true;
+    fetchFuel(db.auto.cp).then(function (r) {
+      var rd = function (x) { return Math.round(x * 1000) / 1000; };
+      db.settings.carburants.sp98.prixL = rd(r.sp98.avg);
+      db.settings.carburants.diesel.prixL = rd(r.gazole.avg);
+      recordPrices();
+      db.auto.maj = new Date().toISOString();
+      db.auto.info = 'moins cher, ' + r.zone + ' (' + r.sp98.n + ' stations SP98, ' + r.gazole.n + ' gazole)';
+      save(); if (manual) toast('Prix mis à jour'); render();
+    }).catch(function () {
+      if (manual) toast('Mise à jour impossible : derniers prix conservés');
+    }).then(function () { fuelBusy = false; });
+  }
+  function autoNote() {
+    if (!db.auto.on && !db.auto.maj) return '';
+    var d = db.auto.maj ? new Date(db.auto.maj).toLocaleString('fr-FR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : null;
+    return d ? 'Prix mis à jour le ' + d + ' · ' + db.auto.info : 'Prix pas encore mis à jour.';
+  }
+  function appLinks() {
+    var L = [['Electroverse', 'https://apps.apple.com/fr/app/id1535444463', 'electroverse'],
+             ['Chargemap', 'https://apps.apple.com/fr/app/id438176982', 'chargemap'],
+             ['Ze-Watt', 'https://apps.apple.com/fr/app/ze-watt/id1227040817', 'zewatt']];
+    return '<section class="card"><h2>Mes applis de recharge</h2><div class="applinks">' + L.map(function (l) {
+      return '<a class="applink ap-' + l[2] + '" href="' + l[1] + '" target="_blank" rel="noopener noreferrer" aria-label="Ouvrir ' + l[0] + '">' +
+        '<img class="logo" src="icons/logos/' + l[2] + '.png" alt="" loading="lazy"><span class="lname">' + l[0] + '</span></a>';
+    }).join('') + '</div></section>';
+  }
+  /* Logo absent : on garde le nom de l'appli à la place */
+  document.addEventListener('error', function (ev) {
+    var t = ev.target; if (t && t.classList && t.classList.contains('logo')) t.parentNode.classList.add('nologo');
+  }, true);
+
   /* ---------- Démarrage ---------- */
+  if (!Object.keys(db.hist).length) { recordPrices(); save(); }
   render();
+  updateFuel(false);
   try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     var hadController = !!navigator.serviceWorker.controller;
