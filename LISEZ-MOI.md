@@ -33,7 +33,7 @@ Réglages → **Exporter la sauvegarde (.json)** (enregistrer dans Fichiers). **
 Un export `.csv` est aussi disponible pour Excel. Pense à sauvegarder régulièrement : si l'app est supprimée de l'iPhone, les données le sont aussi.
 
 ## 5. Mettre à jour l'application
-Remplace les fichiers sur l'hébergeur (GitHub) et change `conso-gte-v3` en `v4` dans `sw.js` (le numéro doit changer à chaque version). À l'ouverture suivante, l'app détecte la nouvelle version, se met à jour et se recharge toute seule.
+Remplace les fichiers sur l'hébergeur (GitHub) et change `conso-gte-v8` en `v9` dans `sw.js` (le numéro doit changer à chaque version). À l'ouverture suivante, l'app détecte la nouvelle version, se met à jour et se recharge toute seule.
 Les données déjà saisies (anciennes recharges maison / extérieur / pleins) sont converties automatiquement au nouveau format.
 
 ## Import de relevés (PDF ou CSV)
@@ -67,3 +67,22 @@ Coût électrique aux 100 km : **orange** dès qu'il atteint celui du diesel, **
 
 Ajouts par rapport au classeur : gain cumulé contre SP98 et diesel, courbes, seuils de couleur, saisie en km ou kWh, équivalent €/kWh dans le simulateur.
 Non repris : la cellule B6 (8,4), utilisée par aucune formule.
+
+
+## Simulateur, historique, accueil (V5)
+- **Simulateur** : énergie en kWh ou en km, prix à la minute, au kWh ou au total ; puissance fixe de 3,7 kW. Le prix passe en orange (≥ diesel) ou en rouge (≥ SP98) selon le coût aux 100 km, avec le tableau « mêmes km en essence ».
+- **Historique** : barre de recherche (date, lieu, montant, type).
+- **Accueil** : carte « Prix du kWh comparé à l'essence » ; le bloc « Dernières entrées » est retiré.
+- **Réglages** : prix au litre et consommation (L/100 km) du SP98 et du diesel sont modifiables.
+
+## Prix des carburants automatiques (V6)
+- À chaque ouverture (si l'option est activée dans Réglages), l'app interroge les données publiques « Prix des carburants en France » (data.economie.gouv.fr) et remplace les prix au litre **SP98** et **gazole** par le prix **le plus bas** parmi les stations du code postal (91090 par défaut ; repli sur le département si aucune station du code postal n'a les deux prix).
+- C'est la seule requête réseau de l'app : aucune donnée personnelle n'est envoyée (ton adresse IP est visible du serveur, comme pour tout site). Hors ligne ou en cas d'erreur, les derniers prix sont conservés.
+- Désactive l'option pour garder des prix saisis à la main. Les consommations (L/100 km) restent les tiennes.
+- Accueil : liens vers Electroverse, Chargemap et Ze-Watt.
+
+## Historique des prix et logos (V7)
+- L'app garde **un relevé de prix SP98 / gazole par jour** (mise à jour automatique ou saisie manuelle). Chaque recharge est comparée au prix du carburant **de son jour** (avant le premier relevé : le plus ancien connu). Les moyennes de l'accueil, les courbes (seuils orange/rouge qui bougent dans le temps), l'historique et l'export CSV suivent cette règle. Le simulateur et l'ajout d'une entrée utilisent le prix de la date choisie.
+- Logos : dépose `electroverse.png`, `chargemap.png` et `zewatt.png` dans `icons/logos/` (fond transparent, ~200 px de large). Sans fichier, le nom de l'appli s'affiche à la place.
+
+- Couleurs des trois boutons d'applis : à la fin de `css/style.css` (`.ap-electroverse`, `.ap-chargemap`, `.ap-zewatt`). Le lien Electroverse ouvre sa fiche App Store (l'appli si elle est installée).
