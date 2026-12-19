@@ -262,3 +262,23 @@ li:last-child > .irow{border-bottom:0}
   .sp-fill,.sp-name,.sp-sub{animation:none;opacity:1;transform:none}
   .sp-ring{display:none}
 }
+
+/* Recherche */
+.inp.search{margin-bottom:14px}
+.inp.search svg{width:20px;height:20px;flex:none;stroke:var(--muted);fill:none;stroke-width:2;stroke-linecap:round;margin-right:10px}
+.inp.search input{font-size:17px;font-weight:500}
+
+/* Liens vers les applis de recharge : logos côte à côte */
+.applinks{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.applink{display:flex;align-items:center;justify-content:center;flex-direction:column;gap:6px;min-height:78px;padding:10px 6px;border-radius:14px;background:var(--soft);border:1px solid var(--line,transparent);text-decoration:none;color:var(--primary);font-weight:600;font-size:12.5px;-webkit-tap-highlight-color:transparent}
+.applink:active{opacity:.7}
+.applink .logo{max-width:100%;max-height:44px;width:auto;height:auto;object-fit:contain}
+.applink .lname{display:none}
+.applink.nologo .logo{display:none}
+.applink.nologo .lname{display:block;font-size:14px}
+
+/* Couleurs de marque des trois applis (modifiables ici) */
+.applink{color:#fff;border:0}
+.applink.ap-electroverse{background:#1b0b3b}
+.applink.ap-chargemap{background:#0a74da}
+.applink.ap-zewatt{background:#f59e0b;color:#1a1a1a}
