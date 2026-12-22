@@ -1,6 +1,5 @@
-/* Lecture de relevés (PDF déjà converti en texte, ou CSV) → lignes de recharge.
-   Fonctions pures : aucune donnée n'est envoyée nulle part.
-   Formats reconnus : facture Ze-Watt, rapport de sessions Wallbox, reçu Electroverse, CSV générique. */
+/* Lecture de relevés → lignes de recharge. Fonctions pures : rien n'est envoyé d'ici.
+   CSV : lu localement. PDF : texte masqué (redact) puis réponse de l'IA contrôlée (aiRows). */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.Importer = factory();
@@ -56,7 +55,7 @@
 
   function finish(kind, label, rows, claimed) {
     var found = { count: rows.length, kwh: 0, cost: 0 };
-    rows.forEach(function (r) { if (r.type === 'elec' && r.qtyUnit === 'kwh') found.kwh += r.qty; found.cost += r.cost; });
+    rows.forEach(function (r) { if (r.type === 'elec' && r.qtyUnit === 'kwh') found.kwh += r.qty || 0; found.cost += r.cost || 0; });
     found.kwh = round(found.kwh, 3); found.cost = round(found.cost, 2);
     var check = null;
     if (claimed) {
@@ -67,72 +66,6 @@
       check = { claimed: claimed, found: found, ok: ok };
     }
     return { kind: kind, label: label, rows: rows, check: check, warnings: [] };
-  }
-
-  /* ---------- Facture Ze-Watt ---------- */
-  function parseZeWatt(text) {
-    var t = text.replace(/\s+/g, ' '), rows = [], m;
-    var re = /Recharge du (\d{2})\/(\d{2})\/(\d{4}) \(durée ([^)]*)\) (.*?) ([\d.,]+) kWh ([\d.,]+) € ([\d.,]+) € ([\d.,]+) €/g;
-    while ((m = re.exec(t))) {
-      var date = iso(m[3], m[2], m[1]), kwh = toNum(m[6]), ttc = toNum(m[9]);
-      if (!date || !(kwh > 0) || ttc == null) continue;
-      var d = /(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/.exec(m[4]) || [];
-      var min = (+d[1] || 0) * 60 + (+d[2] || 0) + (+d[3] || 0) / 60;
-      var parts = m[5].split(' - '), code = parts[0] || '', name = parts.length > 1 ? parts[1] : m[5];
-      rows.push({ type: 'elec', date: date, time: null, qtyUnit: 'kwh', qty: kwh, cost: ttc, minutes: min,
-        note: ('Ze-Watt · ' + name + (code ? ' (' + code + ')' : '') + (min ? ' · ' + fmtDur(min) : '')).slice(0, 190),
-        ik: 'zewatt:' + date + ':' + code + ':' + kwh.toFixed(3) + ':' + ttc.toFixed(2) });
-    }
-    var tot = /Total Client\s*:\s*([\d.,]+)\s*€/.exec(t);
-    return finish('zewatt', 'Facture Ze-Watt', rows, tot ? { cost: toNum(tot[1]) } : null);
-  }
-
-  /* ---------- Rapport de sessions Wallbox ---------- */
-  function parseWallbox(text) {
-    var t = text.replace(/\s+/g, ' '), rows = [], m;
-    var re = /(\d{2})\.(\d{2})\.(\d{4}) (\d{1,2}):(\d{2}) ([\d.,]+) kWh (\d+)\s*h\s*(\d+)\s*min ([\d.,]+) EUR/g;
-    while ((m = re.exec(t))) {
-      var date = iso(m[3], m[2], m[1]), kwh = toNum(m[6]), cost = toNum(m[9]);
-      if (!date || !(kwh > 0) || cost == null) continue;
-      var min = +m[7] * 60 + +m[8], time = pad2(m[4]) + ':' + m[5];
-      rows.push({ type: 'elec', date: date, time: time, qtyUnit: 'kwh', qty: kwh, cost: cost, minutes: min,
-        note: 'Wallbox · ' + fmtDur(min),
-        ik: 'wallbox:' + date + 'T' + time + ':' + kwh.toFixed(2) });
-    }
-    var s = /(\d{2}\.\d{2}\.\d{4}) - (\d{2}\.\d{2}\.\d{4}) (\d+) ([\d.,]+) kWh \d+\s*h\s*\d+\s*min ([\d.,]+) EUR/.exec(t);
-    return finish('wallbox', 'Rapport Wallbox', rows, s ? { count: +s[3], kwh: toNum(s[4]), cost: toNum(s[5]) } : null);
-  }
-
-  /* ---------- Reçu Electroverse ---------- */
-  function parseElectroverse(text) {
-    var t = text.replace(/\s+/g, ' '), i = t.indexOf('Début de session');
-    var dm = i > -1 && /(\d{1,2})(?:st|nd|rd|th|er)?\s+([A-Za-zÀ-ÿ.]+)\s+(\d{4})\s+(\d{1,2}):(\d{2})/.exec(t.slice(i));
-    var date = dm ? iso(dm[3], monthNum(dm[2]) || 0, dm[1]) : null;
-    if (!date) throw new Error('Date de session introuvable dans ce reçu.');
-    var kw = /Consommation \[kWh\] ([\d.,]+) € ([\d.,]+)/.exec(t);
-    var pay = /Montant à payer ([\d.,]+) €/.exec(t);
-    var kwh = kw ? toNum(kw[2]) : null, cost = pay ? toNum(pay[1]) : null;
-    if (!(kwh > 0) || cost == null) throw new Error('Énergie ou montant introuvable dans ce reçu.');
-    var tm = /Temps de recharge \[min\] [\d.,]+ € ([\d.,]+)/.exec(t), min = tm ? toNum(tm[1]) : null;
-    var prov = /\b(BELIB)\b/i.exec(t);
-    var adr = /(\d{1,4}\s+(?:Rue|Avenue|Av\.|Boulevard|Bd|Place|Quai|Chemin|Route|Allée|Impasse)\s+[A-Za-zÀ-ÿ' \-]+?)(?=\s+(?:Paris|\d{5}|CO2|\d+[,.]\d+\s*kg))/.exec(t);
-    var id = /Identifiant du reçu\s*:?\s*(\d+)/.exec(t);
-    var time = pad2(dm[4]) + ':' + dm[5];
-    var row = { type: 'elec', date: date, time: time, qtyUnit: 'kwh', qty: kwh, cost: cost, minutes: min,
-      note: ('Electroverse' + (prov ? ' · ' + prov[1].toUpperCase() : '') + (adr ? ' · ' + adr[1].trim() : '') + (min ? ' · ' + fmtDur(min) : '')).slice(0, 190),
-      ik: 'electroverse:' + (id ? id[1] : date + 'T' + time + ':' + kwh.toFixed(2)) };
-    return finish('electroverse', 'Reçu Electroverse' + (prov ? ' (' + prov[1].toUpperCase() + ')' : ''), [row], { cost: cost });
-  }
-
-  function parseDocument(text) {
-    if (/Charging Session Report/i.test(text)) return nonEmpty(parseWallbox(text));
-    if (/Recharge du \d{2}\/\d{2}\/\d{4} \(durée/.test(text.replace(/\s+/g, ' '))) return nonEmpty(parseZeWatt(text));
-    if (/Reçu de session de recharge|Electroverse/i.test(text) && /Montant à payer/i.test(text)) return parseElectroverse(text);
-    throw new Error('Format de document non reconnu. Formats lus : facture Ze-Watt, rapport Wallbox, reçu Electroverse (PDF) ou fichier CSV.');
-  }
-  function nonEmpty(r) {
-    if (!r.rows.length) throw new Error('Aucune recharge trouvée dans ce document.');
-    return r;
   }
 
   /* ---------- CSV générique ---------- */
@@ -189,26 +122,26 @@
     if (iCost < 0) miss.push('une colonne coût (€)');
     if (iKwh < 0 && iKm < 0 && iLit < 0) miss.push('une colonne kWh (ou km, ou litres)');
     if (miss.length) throw new Error('CSV non reconnu : il manque ' + miss.join(', ') + '. En-têtes lus : ' + all[0].join(' | ').slice(0, 120) + '.');
-    var rows = [], skipped = 0;
+    var rows = [], incomplete = 0;
     all.slice(1).forEach(function (r) {
+      if (!r.some(function (c) { return String(c).trim() !== ''; })) return;
       var dt = parseDateTime(r[iDate]), cost = toNum(r[iCost]);
       if (dt && iTime > -1 && !dt.time) { var tm = /(\d{1,2}):(\d{2})/.exec(r[iTime] || ''); if (tm) dt.time = pad2(tm[1]) + ':' + tm[2]; }
       var typ = iType > -1 ? norm(r[iType]) : '';
       var kwh = iKwh > -1 ? toNum(r[iKwh]) : null, km = iKm > -1 ? toNum(r[iKm]) : null, lit = iLit > -1 ? toNum(r[iLit]) : null;
       var essence = /essence|diesel|carburant|fuel|sp98|sp95/.test(typ) || (!(kwh > 0) && !(km > 0) && lit > 0);
-      var row = { date: dt && dt.date, time: dt && dt.time, cost: cost, minutes: null,
+      var row = { date: dt ? dt.date : null, time: dt ? dt.time : null, cost: cost != null && cost >= 0 ? cost : null, minutes: null,
         note: iNote > -1 ? String(r[iNote] || '').trim().slice(0, 190) : '' };
-      if (!dt || cost == null || cost < 0) { skipped++; return; }
-      if (essence) { if (!(lit > 0)) { skipped++; return; } row.type = 'essence'; row.qtyUnit = 'l'; row.qty = lit; }
-      else if (kwh > 0) { row.type = 'elec'; row.qtyUnit = 'kwh'; row.qty = kwh; }
-      else if (km > 0) { row.type = 'elec'; row.qtyUnit = 'km'; row.qty = km; }
-      else { skipped++; return; }
-      row.ik = 'csv:' + row.type + ':' + row.date + ':' + (row.time || '') + ':' + row.qty + ':' + row.cost;
+      if (essence) { row.type = 'essence'; row.qtyUnit = 'l'; row.qty = lit > 0 ? lit : null; }
+      else if (kwh > 0 || (iKwh > -1 && !(km > 0))) { row.type = 'elec'; row.qtyUnit = 'kwh'; row.qty = kwh > 0 ? kwh : null; }
+      else { row.type = 'elec'; row.qtyUnit = 'km'; row.qty = km > 0 ? km : null; }
+      var full = row.date && row.qty && row.cost != null;
+      if (full) row.ik = 'csv:' + row.type + ':' + row.date + ':' + (row.time || '') + ':' + row.qty + ':' + row.cost; else incomplete++;
       rows.push(row);
     });
-    if (!rows.length) throw new Error('Aucune ligne exploitable dans ce CSV (date, quantité et coût valides requis).');
+    if (!rows.length) throw new Error('Ce CSV ne contient aucune ligne de données.');
     var res = finish('csv', 'Fichier CSV', rows, null);
-    if (skipped) res.warnings.push(skipped + ' ligne(s) ignorée(s) (date, quantité ou coût illisible).');
+    if (incomplete) res.warnings.push(incomplete + ' ligne(s) avec une valeur absente ou illisible : à compléter (✎) ou à laisser de côté. Rien n’a été deviné.');
     return res;
   }
 
@@ -236,6 +169,122 @@
     return out;
   }
 
-  return { itemsToLines: itemsToLines, parseDocument: parseDocument, parseCsv: parseCsv, canGroup: canGroup,
+
+  /* ---------- Lecture par IA : masquage des infos perso + contrôle des réponses ---------- */
+  function escRe(x) { return String(x).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+  /* Retire du texte tout ce qui est personnel AVANT envoi : mots de l'utilisateur, e-mails, téléphones, IBAN, n° de carte. */
+  var GENERIC_LOCAL = ['info', 'contact', 'noreply', 'reply', 'mail', 'admin', 'service', 'support', 'client', 'clients', 'billing', 'factures', 'facture', 'compte', 'hello', 'bonjour', 'team', 'equipe', 'accueil', 'commercial', 'gmail', 'yahoo', 'outlook', 'hotmail'];
+  function redact(text, terms) {
+    var n = 0, out = String(text);
+    var sub = function (re, label) { out = out.replace(re, function () { n++; return label; }); };
+    // 1) e-mails, même tronqués (« nom@yah… ») ; leurs morceaux (prénom, nom) servent ensuite à masquer le reste du texte
+    var tokens = {};
+    out.replace(/([A-Z0-9._%+\-]{2,})@[A-Z0-9.\-…]+/gi, function (m, local) {
+      local.split(/[._\-+0-9]+/).forEach(function (w) {
+        if (/^[a-zà-ÿ]{3,}$/i.test(w) && GENERIC_LOCAL.indexOf(w.toLowerCase()) < 0) tokens[w.toLowerCase()] = 1;
+      });
+      return m;
+    });
+    sub(/[A-Z0-9._%+\-]+@[A-Z0-9.\-…]+/gi, '[e-mail masqué]');
+    Object.keys(tokens).forEach(function (w) {
+      out = out.replace(new RegExp('(^|[^A-Za-zÀ-ÿ])' + escRe(w) + '(?![A-Za-zÀ-ÿ])', 'gi'), function (m, pre) { n++; return pre + '[masqué]'; });
+    });
+    // 2) mots de l'utilisateur (nom, rue, code postal, badge…)
+    (terms || []).forEach(function (t) {
+      t = String(t).trim(); if (t.length < 2) return;
+      sub(new RegExp(escRe(t).replace(/\s+/g, '\\s+'), 'gi'), '[masqué]');
+    });
+    // 3) téléphones (séparateur identique partout : une date comme « 01.11.2026 17 » n'en est pas un), IBAN, cartes
+    sub(/(?:\+33\s?|\b0033\s?|\b0)[1-9]([ .\-]?)\d{2}\1\d{2}\1\d{2}\1\d{2}\b/g, '[tél. masqué]');
+    sub(/\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){3,7}(?:\s?[A-Z0-9]{1,4})?\b/g, '[IBAN masqué]');
+    sub(/\b(?:\d[ \-]?){13,19}\b/g, '[n° masqué]');
+    return { text: out, count: n };
+  }
+  function hasNumber(text, n) {
+    if (typeof n !== 'number' || !isFinite(n)) return false;
+    var forms = [];
+    for (var k = 0; k <= 4; k++) {
+      var t = n.toFixed(k);
+      if (Math.abs(Number(t) - n) > 1e-9) continue;
+      if (k === 0) continue;                         // un entier seul est trop banal : voir plus bas
+      forms.push(t, t.replace('.', ','));
+    }
+    var ok = forms.some(function (f) { return new RegExp('(^|[^0-9.,])' + escRe(f) + '(?![0-9])').test(text); });
+    if (!ok && Number.isInteger(n)) ok = new RegExp('(^|[^0-9.,])' + n + '\\s?(?:€|EUR|euros?|kWh|kwh|L\\b)').test(text);
+    return ok;
+  }
+  function hasDate(text, date) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date || ''); if (!m) return false;
+    var y = m[1], mo = +m[2], d = +m[3], dd = pad2(d), mm = pad2(mo), t = text.replace(/\s+/g, ' ');
+    var f = [dd + '/' + mm + '/' + y, d + '/' + mo + '/' + y, dd + '.' + mm + '.' + y, dd + '-' + mm + '-' + y, y + '-' + mm + '-' + dd, y + '/' + mm + '/' + dd, dd + '/' + mm + '/' + y.slice(2)];
+    if (f.some(function (x) { return t.indexOf(x) > -1; })) return true;
+    var re = /(\d{1,2})(?:er|st|nd|rd|th)?\s+([A-Za-zÀ-ÿ.]+)\s+(\d{4})/g, x;
+    while ((x = re.exec(t))) if (+x[1] === d && monthNum(x[2]) === mo && x[3] === y) return true;
+    var re2 = /([A-Za-zÀ-ÿ.]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})/g;
+    while ((x = re2.exec(t))) if (+x[2] === d && monthNum(x[1]) === mo && x[3] === y) return true;
+    return false;
+  }
+  function hasTime(text, time) {
+    var m = /^(\d{2}):(\d{2})$/.exec(time || ''); if (!m) return false;
+    return text.indexOf(m[1] + ':' + m[2]) > -1 || text.indexOf(+m[1] + ':' + m[2]) > -1 || text.toLowerCase().indexOf(m[1] + 'h' + m[2]) > -1;
+  }
+  /* Transforme la réponse de l'IA en lignes. Toute valeur qui n'apparaît pas dans le texte envoyé est
+     supprimée (« à compléter ») : l'IA ne peut rien ajouter de son cru. */
+  /* La réponse peut nommer les champs un peu autrement, ou donner les nombres en texte : on normalise sans rien inventer. */
+  var AI_ALIASES = {
+    type: ['type', 'categorie'], date: ['date', 'datesession', 'jour', 'datedebut'], time: ['time', 'heure', 'heuredebut'],
+    kwh: ['kwh', 'energiekwh', 'totalenergy', 'energietotale', 'quantitekwh', 'energie', 'quantite', 'energy', 'consommationkwh', 'unitesutilisees'],
+    litres: ['litres', 'litre', 'volume', 'quantitel'],
+    total_ttc: ['totalttc', 'montantttc', 'ttc', 'total', 'montant', 'montantapayer', 'prix', 'cout', 'amount', 'totaleur'],
+    operateur_ou_lieu: ['operateurou lieu', 'operateuroulieu', 'operateur', 'lieu', 'station', 'fournisseur'],
+    ambiguite: ['ambiguite', 'ambiguity', 'remarque'],
+    preuve: ['preuve', 'evidence', 'extrait']
+  };
+  function normRow(r) {
+    var flat = {};
+    Object.keys(r).forEach(function (k) { flat[k.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]/g, '')] = r[k]; });
+    var out = {};
+    Object.keys(AI_ALIASES).forEach(function (k) {
+      for (var i = 0; i < AI_ALIASES[k].length; i++) {
+        var a = AI_ALIASES[k][i].replace(/[^a-z0-9]/g, '');
+        if (flat[a] != null && flat[a] !== '') { out[k] = flat[a]; break; }
+      }
+    });
+    ['kwh', 'litres', 'total_ttc'].forEach(function (k) { if (typeof out[k] === 'string') { var n = toNum(out[k]); out[k] = n == null ? null : n; } });
+    if (typeof out.type === 'string') out.type = /ess|carb|fuel|plein|diesel|gazole/i.test(out.type) ? 'essence' : 'elec';
+    return out;
+  }
+  function aiRows(json, text, perRow) {      // perRow : image → chaque ligne est contrôlée contre sa propre « preuve » recopiée
+    var raw = json && Array.isArray(json.rows) ? json.rows.slice(0, 300) : (Array.isArray(json) ? json.slice(0, 300) : []), rows = [], drop = 0;
+    raw.forEach(function (r) {
+      if (!r || typeof r !== 'object') return;
+      r = normRow(r);
+      var text0 = text; if (perRow) text = typeof r.preuve === 'string' ? r.preuve : '';
+      var type = r.type === 'essence' ? 'essence' : 'elec', w = [];
+      var date = typeof r.date === 'string' && hasDate(text, r.date) ? r.date : null;
+      if (r.date && !date) w.push('date non retrouvée dans le document');
+      var time = typeof r.time === 'string' && hasTime(text, r.time) ? r.time : null;
+      var q0 = type === 'essence' ? r.litres : r.kwh, q = typeof q0 === 'number' && q0 > 0 && hasNumber(text, q0) ? q0 : null;
+      if (q0 != null && q == null) w.push('quantité non retrouvée dans le document');
+      var c0 = r.total_ttc, cost = typeof c0 === 'number' && c0 >= 0 && hasNumber(text, c0) ? c0 : null;
+      if (c0 != null && cost == null) w.push('montant non retrouvé dans le document');
+      if (typeof r.ambiguite === 'string' && r.ambiguite.trim()) w.push('ambigu : ' + r.ambiguite.trim().slice(0, 110));
+      var op = typeof r.operateur_ou_lieu === 'string' ? r.operateur_ou_lieu.trim().slice(0, 80) : '';
+      if (op && text.toLowerCase().indexOf(op.toLowerCase()) < 0) op = '';
+      if (!date && q == null && cost == null) { drop++; return; }
+      if (perRow) w.push('lue sur une image : à comparer avec ta capture');
+      var row = { type: type, date: date, time: time, qtyUnit: type === 'essence' ? 'l' : 'kwh', qty: q, cost: cost, minutes: null,
+                  note: ('IA' + (op ? ' · ' + op : '')).slice(0, 190), aiWarn: w };
+      if (date && q && cost != null) row.ik = 'ai:' + type + ':' + date + ':' + (time || '') + ':' + q + ':' + cost;
+      rows.push(row);
+    });
+    var res = { kind: 'ia', label: 'Lecture par IA', rows: rows, check: null, warnings: [] };
+    if (!rows.length) res.warnings.push('L’IA n’a trouvé aucune recharge ni aucun plein dans ce document.');
+    if (drop) res.warnings.push(drop + ' ligne(s) de la réponse ignorée(s) : aucune valeur retrouvée dans le document.');
+    if (!perRow) res.warnings.push('Lecture par IA : chaque valeur a été recherchée telle quelle dans le texte du document ; celles qui n’y figurent pas sont laissées vides. Vérifie quand même chaque ligne.');
+    return res;
+  }
+
+  return { redact: redact, aiRows: aiRows, hasNumber: hasNumber, hasDate: hasDate, itemsToLines: itemsToLines, parseCsv: parseCsv, canGroup: canGroup,
            groupByDay: groupByDay, toNum: toNum, fmtDur: fmtDur };
 });

@@ -33,7 +33,7 @@ Réglages → **Exporter la sauvegarde (.json)** (enregistrer dans Fichiers). **
 Un export `.csv` est aussi disponible pour Excel. Pense à sauvegarder régulièrement : si l'app est supprimée de l'iPhone, les données le sont aussi.
 
 ## 5. Mettre à jour l'application
-Remplace les fichiers sur l'hébergeur (GitHub) et change `conso-gte-v8` en `v9` dans `sw.js` (le numéro doit changer à chaque version). À l'ouverture suivante, l'app détecte la nouvelle version, se met à jour et se recharge toute seule.
+Remplace les fichiers sur l'hébergeur (GitHub) et change `conso-gte-v16` en `v17` dans `sw.js` (le numéro doit changer à chaque version). À l'ouverture suivante, l'app détecte la nouvelle version, se met à jour et se recharge toute seule.
 Les données déjà saisies (anciennes recharges maison / extérieur / pleins) sont converties automatiquement au nouveau format.
 
 ## Import de relevés (PDF ou CSV)
@@ -86,3 +86,35 @@ Non repris : la cellule B6 (8,4), utilisée par aucune formule.
 - Logos : dépose `electroverse.png`, `chargemap.png` et `zewatt.png` dans `icons/logos/` (fond transparent, ~200 px de large). Sans fichier, le nom de l'appli s'affiche à la place.
 
 - Couleurs des trois boutons d'applis : à la fin de `css/style.css` (`.ap-electroverse`, `.ap-chargemap`, `.ap-zewatt`). Le lien Electroverse ouvre sa fiche App Store (l'appli si elle est installée).
+
+## Import de documents : vérification (V8)
+- Lecture **100 % sur l'iPhone, sans IA en ligne** : le PDF est lu par des règles précises (formats Ze-Watt, Wallbox, Electroverse). Rien n'est envoyé nulle part.
+- Écran de vérification : chaque ligne montre date, heure, quantité, montant, prix par kWh et coût aux 100 km. Le crayon ✎ permet de corriger une valeur.
+- Valeur absente ou illisible → ligne « À compléter » (non importable tant qu'elle n'est pas remplie, jamais devinée). Valeur douteuse (prix inhabituel, date future, montant à 0 €) → pastille orange « À vérifier ».
+- Doublons : un document déjà importé est reconnu (identifiant du reçu, ou date + quantité + montant) et sa ligne est décochée, étiquetée « Déjà présent ».
+- Un PDF d'un autre format est refusé avec une explication au lieu de créer des champs au hasard.
+
+## Lecture de documents par IA — Gemini (V9)
+- **Quand** (V10) : **tous** les PDF passent par l'IA. La lecture « maison » des formats Ze-Watt, Wallbox et Electroverse a été retirée. Sur l'iPhone, l'app ne fait plus qu'extraire le texte du PDF ; un bouton « Lire avec l'IA (Gemini) » apparaît ensuite. Les CSV restent lus localement.
+- **Ce qui part** : uniquement le **texte** du PDF (extrait sur l'iPhone), jamais le fichier. Avant l'envoi, l'app masque tes « mots à masquer » (Réglages : nom, rue, code postal, n° de badge…) ainsi que les e-mails, téléphones, IBAN et numéros de carte, puis te montre le texte exact qui sera envoyé. Rien ne part sans ton « Envoyer ».
+- **Où** : directement de l'iPhone vers `generativelanguage.googleapis.com` (API Gemini de Google). Aucun autre serveur, aucun Google Drive.
+- **Clé** : à créer dans Google AI Studio, collée dans Réglages. Elle reste dans le stockage local de l'iPhone (clé `conso-gte:ai`), n'est jamais exportée dans la sauvegarde. Quiconque aurait accès à ton iPhone déverrouillé et à Safari pourrait la lire : utilise une clé dédiée à cette app, que tu peux supprimer dans AI Studio.
+- **Pas d'invention** : chaque date, quantité et montant renvoyé par l'IA est recherché tel quel dans le texte envoyé ; sinon il est vidé et la ligne passe en « À compléter ». Les doublons sont détectés comme pour les autres imports.
+- Modèle par défaut : `gemini-flash-latest` (modifiable dans Réglages).
+
+- V10.1 : consigne à l'IA renforcée (tableaux de PDF aplatis, toutes les sessions d'un relevé), lecture tolérante aux noms de champs et aux nombres écrits en texte, et panneau « Réponse brute de l'IA (diagnostic) » sous chaque document lu.
+
+## Choix du modèle Gemini (V10.2)
+- Réglages › Lecture par IA : **modèle principal** et **modèle de secours** (listes déroulantes). « Charger la liste des modèles de ma clé » interroge Google pour n'afficher que les modèles que ta clé peut utiliser.
+- Modèle saturé (erreur 503, ou 500/502/504) : 2 nouveaux essais espacés, puis bascule sur le modèle de secours. Quota atteint (429) ou modèle introuvable (404) : bascule immédiate.
+- L'ancien alias `gemini-flash-latest` (toujours le dernier modèle, souvent saturé) n'est plus utilisé par défaut. Le modèle réellement utilisé s'affiche dans le panneau de diagnostic.
+- Les limites de requêtes de l'offre gratuite sont propres à chaque modèle : voir Google AI Studio › Rate limit.
+
+## V10.3 : kWh et masquage
+- Réponse de l'IA : toutes les clés sont désormais obligatoires (`null` si l'info est absente), avec une description par champ (l'énergie est le nombre suivi de « kWh », colonne « Total energy » d'un rapport Wallbox). Avant, un modèle léger pouvait omettre les kWh.
+- Masquage : un e-mail, même tronqué (`nom@yah...`), est masqué ; son prénom et son nom sont ensuite masqués partout dans le texte. Un numéro de téléphone n'est plus confondu avec une date + heure.
+
+## Images et bulles d'aide (V11)
+- **Images** : tu peux choisir une capture d'écran ou une photo (PNG, JPEG, HEIC, WebP) comme un PDF. Comme l'app ne peut pas repérer ton nom ou ton adresse sur une image, **tu traces toi-même des rectangles noirs** dessus (doigt) avant l'envoi. Seule l'image redimensionnée (2000 px max) et ré-encodée en JPEG, donc sans métadonnées (GPS, appareil), part vers Gemini.
+- **Contrôle** : sur une image, il n'y a pas de texte du document pour vérifier l'IA. Elle doit donc recopier la ligne lue (« preuve ») ; une valeur absente de cette preuve est supprimée. Toutes les lignes arrivent **décochées**, avec la mention « lue sur une image » : compare avec ta capture, puis coche.
+- **Bulles d'aide** : les textes explicatifs sont remplacés par un petit « i » à côté du titre ou du champ ; toucher le « i » ouvre l'explication. Les informations qui changent (prix des seuils, date de la dernière mise à jour des prix, doublons) restent affichées.
